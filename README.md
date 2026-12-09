@@ -23,17 +23,22 @@ Data is stored encrypted on cloudflare D1
 After you sign in, Fake Mail exposes its own MCP server for that Clerk user. This is the product endpoint, not [Clerk's dashboard MCP](https://mcp.clerk.com/mcp).
 
 - Endpoint: `https://mail.fakeact.fun/mcp`
-- Transport: Streamable HTTP (POST). No browser session cookie. An unauthenticated `GET` returns `401` with the same `WWW-Authenticate` Bearer challenge as a `tools/call` that has no token. `initialize` and `tools/list` still work without a token. A `GET` that already has an `Authorization` header is still verified by Clerk before it reaches the streamable transport.
-- Auth: Clerk OAuth. A client that receives `401` follows `/.well-known/oauth-protected-resource/mcp` to this site's Clerk instance, opens a browser so you can sign in and approve access, then retries with a bearer token. The token audience is the MCP URL above and the scope is `profile`. Older clients can also read `/.well-known/oauth-authorization-server`.
+- Transport: Streamable HTTP (POST). No browser session cookie. An unauthenticated `GET` returns `401` with the same `WWW-Authenticate` Bearer challenge as a `tools/call` that has no token. `initialize` and `tools/list` still work without a token.
+- Auth:
+  - **Personal MCP Token (recommended for persistent connections)**: Sign in and open `/settings` to generate a personal token (`fm_...`) bound to your account (stored as a SHA-256 hash in D1 `mcp_tokens`, revocable anytime). Pass it via `Authorization: Bearer fm_...` — works across all Streamable HTTP MCP clients without OAuth popups or client registration issues.
+  - **Clerk OAuth**: A client that receives `401` follows `/.well-known/oauth-protected-resource/mcp` (or `/.well-known/oauth-protected-resource`) to this site's Clerk instance, opens a browser so you can sign in and approve access, then retries with a bearer token. The token audience is the MCP URL above and the scope is `profile`. Older clients can also read `/.well-known/oauth-authorization-server`.
 - Anonymous 2-hour addresses (KV `/api/get`) are not available here. Only mailboxes stored for the signed-in user are.
 
-Connect with any MCP client that supports Streamable HTTP and OAuth, for example:
+Connect with any MCP client that supports Streamable HTTP (with a Personal MCP Token from `/settings`):
 
 ```json
 {
   "mcpServers": {
     "fakemail": {
-      "url": "https://mail.fakeact.fun/mcp"
+      "url": "https://mail.fakeact.fun/mcp",
+      "headers": {
+        "Authorization": "Bearer fm_your_personal_mcp_token"
+      }
     }
   }
 }
@@ -46,8 +51,11 @@ Tools:
 | `create_mailbox` | `{ alias? }` optional remark, at most 400 characters | `{ mailbox: { id, email_address, alias, created_at } }` |
 | `delete_mailbox` | `{ id }` mailbox id | `{ deleted: true, id }` |
 | `list_mailboxes` | `{}` | `{ mailboxes: [{ id, email_address, alias, created_at }] }` |
+| `update_mailbox_alias` | `{ id, alias }`, at most 400 characters. Use `""` to clear the alias. | `{ mailbox: { id, email_address, alias, created_at } }` |
 | `list_messages` | `{ id }` mailbox id | `{ mailbox_id, messages: [{ message_id, subject, sender, senderName, cc, received_at, is_read }] }` (no body) |
 | `get_message` | `{ message_id }` | `{ message: { message_id, subject, sender, senderName, cc, content, received_at, is_read } }` |
+| `set_message_read_status` | `{ message_id, is_read }`. Use `true` for read and `false` for unread. | `{ message_id, is_read }` with `1` for read and `0` for unread. |
+| `delete_message` | `{ message_id }` | `{ deleted: true, message_id }`. Permanently removes the message, its status, and its tag associations. |
 
 `create_mailbox` generates the address the same way as `POST /api/generate` (`word.word` + a number from 0 to 999 + `@fakeact.fun`). It does not accept a custom local-part. A user can have at most 5 mailboxes. `delete_mailbox` removes a mailbox only when `user_email_addresses.user_id` is the signed-in user, and also deletes that mailbox's `emails`, `email_status`, and `email_tag_relations` rows. `content` is the plain-text body when the message has one, otherwise the HTML body. The same fields are returned by `GET /api/getMails`. `get_message` does not mark the message read.
 

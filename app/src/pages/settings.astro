@@ -4,12 +4,15 @@ import Bar from '@/components/Bar.astro';
 import { ArrowLeft } from 'lucide-react';
 import {Accounts} from '@/components/mail/Accounts';
 import { CopyButton } from '@/components/CopyButton';
+import { McpTokens } from '@/components/mcp/McpTokens';
 import { resolveMcpResourceUrl } from '@/lib/mcp/resource';
 import { mcpAgentPrompt } from '@/lib/mcp/prompt';
+import { isTokenError, listMcpTokens, type McpTokenRecord } from '@/lib/mcp/token';
 const { userId } = Astro.locals.auth();
 const mcpUrl = resolveMcpResourceUrl(Astro.locals.runtime?.env);
 const mcpPrompt = mcpAgentPrompt(mcpUrl);
 const accounts: {id: number; email_address: string; alias: string; created_at: string;}[] = [];
+let mcpTokens: McpTokenRecord[] = [];
 if(Astro.locals.runtime) {
     const { env } = Astro.locals.runtime;
     const stmt = env.MAIL_DB.prepare("SELECT id,email_address,alias,created_at FROM user_email_addresses WHERE user_id = ?").bind(userId);
@@ -25,6 +28,12 @@ if(Astro.locals.runtime) {
                 alias: row.alias as string,
                 created_at: row.created_at as string
             });
+        }
+    }
+    if (userId && env.MAIL_DB) {
+        const tokenResult = await listMcpTokens(env.MAIL_DB, userId);
+        if (!isTokenError(tokenResult)) {
+            mcpTokens = tokenResult.tokens;
         }
     }
 }
@@ -52,11 +61,16 @@ if(Astro.locals.runtime) {
                     <CopyButton client:load text={mcpUrl} label="Copy URL" />
                 </div>
                 <ol class="mt-3 list-decimal space-y-1 pl-5 text-sm text-gray-500">
-                    <li>Add the endpoint above. The transport is Streamable HTTP. The client sends MCP messages with POST.</li>
-                    <li>The client opens Clerk so you can sign in and approve access. The token audience is this URL and the scope is <code>profile</code>. A browser session cookie is not used.</li>
-                    <li>The agent can call <code>create_mailbox</code> (optional alias; the address is generated; at most 5), <code>delete_mailbox</code> with a mailbox id, <code>list_mailboxes</code>, <code>list_messages</code> with a mailbox id, and <code>get_message</code> with a message id. <code>get_message</code> returns the body and does not mark the message read. <code>delete_mailbox</code> removes that mailbox and its messages.</li>
+                    <li>Create a Personal MCP Token below and paste the generated config into your MCP client (works persistently with Cursor, Claude, Antigravity, VS Code, etc.), or connect via Clerk OAuth.</li>
+                    <li>The transport is Streamable HTTP (POST). Send <code>Authorization: Bearer fm_...</code> for a personal token, or authenticate via Clerk OAuth. Browser session cookies are not used.</li>
+                    <li>
+                        Use <code>create_mailbox</code> to generate an address with an optional alias (up to 5 mailboxes), <code>list_mailboxes</code> to find mailbox IDs, <code>update_mailbox_alias</code> to edit or clear an alias, and <code>delete_mailbox</code> to remove a mailbox and its messages.
+                        Use <code>list_messages</code> with a mailbox ID to find message IDs. <code>get_message</code> returns the body and does not mark the message read.
+                        Use <code>set_message_read_status</code> to mark a message read or unread and <code>delete_message</code> to permanently delete a message.
+                    </li>
                     <li>Only mailboxes saved for your signed-in account are available. Anonymous 2-hour addresses are not part of this MCP.</li>
                 </ol>
+                <McpTokens client:load mcpUrl={mcpUrl} initialTokens={mcpTokens} />
                 <div class="mt-4 flex flex-wrap items-center justify-between gap-2">
                     <h3 class="text-sm font-semibold">Prompt to paste into an agent</h3>
                     <CopyButton client:load text={mcpPrompt} label="Copy prompt" />

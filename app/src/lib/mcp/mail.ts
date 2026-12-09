@@ -9,16 +9,21 @@ import { generate } from 'random-words';
 const MAIL_DOMAIN = '@fakeact.fun';
 const MAX_MAILBOXES = 5;
 const MAX_ALIAS_LENGTH = 400;
+const OWNED_MESSAGE_IDS_SQL = `SELECT e.id FROM emails e
+    JOIN user_email_addresses uea ON e.user_email_id = uea.id
+    WHERE e.message_id = ? AND uea.user_id = ?`;
+
+type MailResult = { results?: Record<string, unknown>[]; meta?: { changes?: number } };
 
 export interface MailStatement {
-    run(): Promise<{ results?: Record<string, unknown>[]; meta?: { changes?: number } }>;
+    run(): Promise<MailResult>;
 }
 
 export interface MailDb {
     prepare(sql: string): {
         bind(...values: unknown[]): MailStatement;
     };
-    batch(statements: MailStatement[]): Promise<{ results?: Record<string, unknown>[]; meta?: { changes?: number } }[]>;
+    batch(statements: MailStatement[]): Promise<MailResult[]>;
 }
 
 export type Mailbox = {
@@ -59,19 +64,28 @@ function integer(value: unknown): number {
     return Number.isFinite(n) ? n : 0;
 }
 
+async function execute(
+    db: MailDb,
+    sql: string,
+    params: unknown[],
+    failure: string,
+): Promise<MailResult | MailError> {
+    try {
+        return await db.prepare(sql).bind(...params).run();
+    } catch (error) {
+        console.error('MCP mail query failed', error);
+        return { error: failure };
+    }
+}
+
 async function query(
     db: MailDb,
     sql: string,
     params: unknown[],
     failure = 'Could not read mail.',
 ): Promise<Record<string, unknown>[] | MailError> {
-    try {
-        const result = await db.prepare(sql).bind(...params).run();
-        return result.results ?? [];
-    } catch (error) {
-        console.error('MCP mail query failed', error);
-        return { error: failure };
-    }
+    const result = await execute(db, sql, params, failure);
+    return isMailError(result) ? result : result.results ?? [];
 }
 
 /**
@@ -124,6 +138,42 @@ export async function createMailbox(
     const row = rows[0];
     if (!row) return { error: 'Something wrong or exists, please try again!' };
     return { mailbox: toMailbox(row) };
+}
+
+export async function updateMailboxAlias(
+    db: MailDb,
+    userId: string,
+    mailboxId: number,
+    alias: string,
+): Promise<{ mailbox: Mailbox } | MailError> {
+    if (!userId) return { error: 'Sign in is required.' };
+    if (!Number.isInteger(mailboxId) || mailboxId <= 0) return { error: 'Mailbox not found.' };
+    if (alias.length > MAX_ALIAS_LENGTH) return { error: 'remark is too long!' };
+
+    const params = [userId, mailboxId];
+    const failure = 'Could not update mailbox.';
+    const owned = await query(db, 'SELECT id FROM user_email_addresses WHERE user_id = ? AND id = ?', params, failure);
+    if (isMailError(owned)) return owned;
+    if (owned.length === 0) return { error: 'Mailbox not found.' };
+
+    const updated = await execute(
+        db,
+        'UPDATE user_email_addresses SET alias = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ? AND id = ?',
+        [alias, ...params],
+        failure,
+    );
+    if (isMailError(updated)) return updated;
+    if (updated.meta?.changes === 0) return { error: 'Mailbox not found.' };
+
+    const rows = await query(
+        db,
+        'SELECT id, email_address, alias, created_at FROM user_email_addresses WHERE user_id = ? AND id = ?',
+        params,
+        failure,
+    );
+    if (isMailError(rows)) return rows;
+    const row = rows[0];
+    return row ? { mailbox: toMailbox(row) } : { error: 'Mailbox not found.' };
 }
 
 export async function deleteMailbox(
@@ -235,6 +285,70 @@ export async function getMessage(
             content: text(row.body_text) || text(row.body_html),
         },
     };
+}
+
+export async function setMessageReadStatus(
+    db: MailDb,
+    userId: string,
+    messageId: string,
+    isRead: boolean,
+): Promise<{ message_id: string; is_read: 0 | 1 } | MailError> {
+    if (!userId) return { error: 'Sign in is required.' };
+    if (!messageId || messageId.length > 2000) return { error: 'Email not found.' };
+
+    const failure = 'Could not update message status.';
+    const owned = await query(db, OWNED_MESSAGE_IDS_SQL, [messageId, userId], failure);
+    if (isMailError(owned)) return owned;
+    if (owned.length === 0) return { error: 'Email not found.' };
+
+    const readStatus: 0 | 1 = isRead ? 1 : 0;
+    // Preserve the row and its other status fields when replacing it.
+    const updated = await execute(
+        db,
+        `INSERT OR REPLACE INTO email_status
+         (email_id, user_id, is_read, id, is_starred, is_archived, notes, created_at, updated_at)
+         SELECT e.id, ?, ?, es.id,
+             CASE WHEN es.id IS NULL THEN 0 ELSE es.is_starred END,
+             CASE WHEN es.id IS NULL THEN 0 ELSE es.is_archived END,
+             es.notes, COALESCE(es.created_at, CURRENT_TIMESTAMP), CURRENT_TIMESTAMP
+         FROM emails e
+         JOIN user_email_addresses uea ON e.user_email_id = uea.id
+         LEFT JOIN email_status es ON es.email_id = e.id AND es.user_id = ?
+         WHERE e.message_id = ? AND uea.user_id = ?`,
+        [userId, readStatus, userId, messageId, userId],
+        failure,
+    );
+    if (isMailError(updated)) return updated;
+    if (updated.meta?.changes === 0) return { error: 'Email not found.' };
+    return { message_id: messageId, is_read: readStatus };
+}
+
+export async function deleteMessage(
+    db: MailDb,
+    userId: string,
+    messageId: string,
+): Promise<{ deleted: true; message_id: string } | MailError> {
+    if (!userId) return { error: 'Sign in is required.' };
+    if (!messageId || messageId.length > 2000) return { error: 'Email not found.' };
+
+    const failure = 'Could not delete email.';
+    const owned = await query(db, OWNED_MESSAGE_IDS_SQL, [messageId, userId], failure);
+    if (isMailError(owned)) return owned;
+    if (owned.length === 0) return { error: 'Email not found.' };
+
+    const statements: [string, unknown[]][] = [
+        [`DELETE FROM email_tag_relations WHERE email_id IN (${OWNED_MESSAGE_IDS_SQL})`, [messageId, userId]],
+        [`DELETE FROM email_status WHERE user_id = ? AND email_id IN (${OWNED_MESSAGE_IDS_SQL})`, [userId, messageId, userId]],
+        [`DELETE FROM emails WHERE message_id = ? AND user_email_id IN (SELECT id FROM user_email_addresses WHERE user_id = ?)`, [messageId, userId]],
+    ];
+    try {
+        const results = await db.batch(statements.map(([sql, params]) => db.prepare(sql).bind(...params)));
+        if (results[2]?.meta?.changes === 0) return { error: 'Email not found.' };
+    } catch (error) {
+        console.error('MCP mail delete failed', error);
+        return { error: failure };
+    }
+    return { deleted: true, message_id: messageId };
 }
 
 function toMailbox(row: Record<string, unknown>): Mailbox {
