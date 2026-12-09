@@ -1,7 +1,7 @@
 import { createClerkClient } from '@clerk/backend';
 import { McpAuthError, fetchAuthorizationServerMetadata, generateProtectedResourceMetadata, mcpAuth, metadataCorsHeaders, streamableHttpHandler, type McpAuthOptions } from '@clerk/mcp-tools/hono';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/server';
-import { Hono } from 'hono';
+import { Hono, type Handler } from 'hono';
 import { cors } from 'hono/cors';
 import type { MailDb } from './mail';
 import { resolveMcpResourceUrl } from './resource';
@@ -83,7 +83,7 @@ export function createMcpApp(env: McpRuntimeEnv) {
         return c.json({ error: 'server_error' }, 500);
     });
 
-    const serveProtectedResourceMetadata = (c: Parameters<Parameters<Hono['all']>[1]>[0]) => {
+    const serveProtectedResourceMetadata: Handler = (c) => {
         if (c.req.method === 'OPTIONS') return c.body(null, 200, metadataCorsHeaders);
         return c.json(generateProtectedResourceMetadata({
             publishableKey,
@@ -128,7 +128,7 @@ export function createMcpApp(env: McpRuntimeEnv) {
             return streamableHttpHandler(
                 () => createMailMcpServer(env.MAIL_DB ?? unavailableDb(), verified.userId),
                 WebStandardStreamableHTTPServerTransport,
-            )(c, next);
+            )(c);
         }
 
         // mcpAuth returns 405 for an unauthenticated GET while the handshake is

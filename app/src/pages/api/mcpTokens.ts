@@ -13,7 +13,9 @@ function json(payload: Record<string, unknown>, status = 200) {
     });
 }
 
-function getAuthenticatedDb(locals: APIContext['locals']) {
+function getAuthenticatedDb(locals: APIContext['locals']):
+    | { error: Response }
+    | { userId: string; db: D1Database } {
     const { userId } = locals.auth();
     if (!userId) {
         return { error: json({ status: 'unauthorized', code: 401, msg: 'please login!' }, 401) };
