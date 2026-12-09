@@ -3,12 +3,12 @@ import { describe, it } from 'node:test';
 import { mcpAgentPrompt } from './prompt.ts';
 
 describe('MCP agent prompt', () => {
-    it('tells the agent to create or delete mailboxes, list them, and read bodies', () => {
+    it('covers mailbox and message management', () => {
         const url = 'http://localhost:4321/mcp';
         const prompt = mcpAgentPrompt(url);
         assert.equal(
             prompt,
-            `Use the Fake Mail MCP at ${url} (Streamable HTTP) to create or delete mailboxes, list my mailboxes, and read message bodies.`,
+            `Use the Fake Mail MCP at ${url} (Streamable HTTP) to list, create, and delete my mailboxes, and update their aliases. List my messages, read their bodies, mark them as read or unread, and delete them.`,
         );
         assert.equal(prompt.split(url).length - 1, 1);
         assert.doesNotMatch(

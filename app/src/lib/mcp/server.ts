@@ -1,7 +1,10 @@
 import { isClerkAuthInfo } from '@clerk/mcp-tools/hono';
 import { McpServer, type CallToolResult } from '@modelcontextprotocol/server';
 import { z } from 'zod';
-import { createMailbox, deleteMailbox, getMessage, isMailError, listMailboxes, listMessages, type MailDb } from './mail';
+import {
+    createMailbox, deleteMailbox, deleteMessage, getMessage, isMailError, listMailboxes, listMessages,
+    setMessageReadStatus, updateMailboxAlias, type MailDb,
+} from './mail';
 
 const mailboxSchema = z.object({
     id: z.number().int(),
@@ -44,7 +47,8 @@ function toolJson(data: Record<string, unknown>): CallToolResult {
     };
 }
 
-function userIdFrom(ctx: ToolContext): string | undefined {
+function userIdFrom(ctx: ToolContext, authenticatedUserId?: string): string | undefined {
+    if (authenticatedUserId) return authenticatedUserId;
     const authInfo = ctx.http?.authInfo;
     if (!isClerkAuthInfo(authInfo)) return undefined;
     return authInfo.extra.userId;
@@ -53,12 +57,12 @@ function userIdFrom(ctx: ToolContext): string | undefined {
 /**
  * Stateless MCP server for one request. Tools use the signed-in user's D1 mail.
  */
-export function createMailMcpServer(db: MailDb): McpServer {
+export function createMailMcpServer(db: MailDb, authenticatedUserId?: string): McpServer {
     const server = new McpServer(
         { name: 'fakemail', version: '1.0.0' },
         {
             instructions:
-                'Fake Mail MCP for the signed-in user at mail.fakeact.fun. create_mailbox adds one generated @fakeact.fun address (maximum 5, optional alias). delete_mailbox removes one mailbox that user owns, including its messages. list_mailboxes lists addresses. list_messages with a mailbox id lists messages, and get_message with a message_id reads the body. Tools do not mark mail read, do not accept a custom address, and do not read anonymous 2-hour addresses.',
+                'Fake Mail MCP for the signed-in user at mail.fakeact.fun. create_mailbox adds one generated @fakeact.fun address (maximum 5, optional alias), list_mailboxes lists addresses, update_mailbox_alias edits or clears a remark, and delete_mailbox deletes a mailbox and its messages. list_messages lists messages by mailbox id, and get_message reads the body by message_id without changing its read status. set_message_read_status marks a message as read or unread, and delete_message permanently removes a message. Custom address prefixes and anonymous 2-hour addresses are unsupported.',
         },
     );
 
@@ -74,7 +78,7 @@ export function createMailMcpServer(db: MailDb): McpServer {
             outputSchema: z.object({ mailbox: mailboxSchema }),
         },
         async ({ alias }, ctx) => {
-            const userId = userIdFrom(ctx);
+            const userId = userIdFrom(ctx, authenticatedUserId);
             if (!userId) return toolError('Sign in with Clerk to read your mailboxes.');
             const result = await createMailbox(db, userId, alias);
             if (isMailError(result)) return toolError(result.error);
@@ -97,9 +101,30 @@ export function createMailMcpServer(db: MailDb): McpServer {
             }),
         },
         async ({ id }, ctx) => {
-            const userId = userIdFrom(ctx);
+            const userId = userIdFrom(ctx, authenticatedUserId);
             if (!userId) return toolError('Sign in with Clerk to read your mailboxes.');
             const result = await deleteMailbox(db, userId, id);
+            if (isMailError(result)) return toolError(result.error);
+            return toolJson(result);
+        },
+    );
+
+    server.registerTool(
+        'update_mailbox_alias',
+        {
+            title: 'Update mailbox alias',
+            description:
+                'Updates the remark or alias of a mailbox owned by the signed-in user. The alias can be at most 400 characters, and an empty string clears it. Refuses a mailbox that user does not own.',
+            inputSchema: z.object({
+                id: z.number().int().positive().describe('Mailbox id from list_mailboxes.'),
+                alias: z.string().max(400).describe('New remark/alias for the mailbox (empty string clears it). At most 400 characters.'),
+            }),
+            outputSchema: z.object({ mailbox: mailboxSchema }),
+        },
+        async ({ id, alias }, ctx) => {
+            const userId = userIdFrom(ctx, authenticatedUserId);
+            if (!userId) return toolError('Sign in is required.');
+            const result = await updateMailboxAlias(db, userId, id, alias);
             if (isMailError(result)) return toolError(result.error);
             return toolJson(result);
         },
@@ -115,7 +140,7 @@ export function createMailMcpServer(db: MailDb): McpServer {
             outputSchema: z.object({ mailboxes: z.array(mailboxSchema) }),
         },
         async (_args, ctx) => {
-            const userId = userIdFrom(ctx);
+            const userId = userIdFrom(ctx, authenticatedUserId);
             if (!userId) return toolError('Sign in with Clerk to read your mailboxes.');
             const result = await listMailboxes(db, userId);
             if (isMailError(result)) return toolError(result.error);
@@ -138,7 +163,7 @@ export function createMailMcpServer(db: MailDb): McpServer {
             }),
         },
         async ({ id }, ctx) => {
-            const userId = userIdFrom(ctx);
+            const userId = userIdFrom(ctx, authenticatedUserId);
             if (!userId) return toolError('Sign in with Clerk to read your mailboxes.');
             const result = await listMessages(db, userId, id);
             if (isMailError(result)) return toolError(result.error);
@@ -158,9 +183,56 @@ export function createMailMcpServer(db: MailDb): McpServer {
             outputSchema: z.object({ message: messageSchema }),
         },
         async ({ message_id }, ctx) => {
-            const userId = userIdFrom(ctx);
+            const userId = userIdFrom(ctx, authenticatedUserId);
             if (!userId) return toolError('Sign in with Clerk to read your mailboxes.');
             const result = await getMessage(db, userId, message_id);
+            if (isMailError(result)) return toolError(result.error);
+            return toolJson(result);
+        },
+    );
+
+    server.registerTool(
+        'set_message_read_status',
+        {
+            title: 'Set message read status',
+            description:
+                'Marks one message owned by the signed-in user as read (is_read: true) or unread (is_read: false).',
+            inputSchema: z.object({
+                message_id: z.string().min(1).max(2000).describe('message_id from list_messages.'),
+                is_read: z.boolean().describe('true to mark as read, false to mark as unread.'),
+            }),
+            outputSchema: z.object({
+                message_id: z.string(),
+                is_read: z.union([z.literal(0), z.literal(1)]),
+            }),
+        },
+        async ({ message_id, is_read }, ctx) => {
+            const userId = userIdFrom(ctx, authenticatedUserId);
+            if (!userId) return toolError('Sign in is required.');
+            const result = await setMessageReadStatus(db, userId, message_id, is_read);
+            if (isMailError(result)) return toolError(result.error);
+            return toolJson(result);
+        },
+    );
+
+    server.registerTool(
+        'delete_message',
+        {
+            title: 'Delete message',
+            description:
+                'Permanently deletes one message owned by the signed-in user, including its status and tag relations. Refuses a message that user does not own.',
+            inputSchema: z.object({
+                message_id: z.string().min(1).max(2000).describe('message_id from list_messages.'),
+            }),
+            outputSchema: z.object({
+                deleted: z.literal(true),
+                message_id: z.string(),
+            }),
+        },
+        async ({ message_id }, ctx) => {
+            const userId = userIdFrom(ctx, authenticatedUserId);
+            if (!userId) return toolError('Sign in is required.');
+            const result = await deleteMessage(db, userId, message_id);
             if (isMailError(result)) return toolError(result.error);
             return toolJson(result);
         },

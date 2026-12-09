@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { createMailbox, deleteMailbox, generateMailboxAddress, getMessage, listMailboxes, listMessages, type MailDb } from './mail.ts';
+import {
+    createMailbox, deleteMailbox, deleteMessage, generateMailboxAddress, getMessage, listMailboxes, listMessages,
+    setMessageReadStatus, updateMailboxAlias, type MailDb,
+} from './mail.ts';
 
 type Call = { sql: string; params: unknown[] };
 type RunResult = { results?: Record<string, unknown>[]; meta?: { changes?: number } };
@@ -271,5 +274,141 @@ describe('logged-in mail queries', () => {
         });
         const result = await deleteMailbox(db, 'user_owner', 7);
         assert.deepEqual(result, { error: 'Could not delete mailbox.' });
+    });
+});
+
+describe('updateMailboxAlias', () => {
+    for (const alias of ['New alias', '']) {
+        it(`returns the mailbox after ${alias ? 'updating' : 'clearing'} its alias`, async () => {
+            const mailbox = { id: 7, email_address: 'owner.box@example.test', alias, created_at: '2026-01-01 00:00:00' };
+            const { db, calls } = createDb((sql) => {
+                if (sql.startsWith('SELECT id FROM')) return [{ id: 7 }];
+                if (sql.startsWith('UPDATE')) return { meta: { changes: 1 } };
+                return [mailbox];
+            });
+            assert.deepEqual(await updateMailboxAlias(db, 'user_owner', 7, alias), { mailbox });
+            assert.match(calls[0].sql, /^SELECT id FROM user_email_addresses WHERE user_id = \? AND id = \?$/);
+            assert.match(calls[1].sql, /^UPDATE user_email_addresses SET alias = \?, updated_at = CURRENT_TIMESTAMP WHERE user_id = \? AND id = \?$/);
+            assert.match(calls[2].sql, /^SELECT id, email_address, alias, created_at FROM user_email_addresses WHERE user_id = \? AND id = \?$/);
+            assert.deepEqual(calls.map(({ params }) => params), [['user_owner', 7], [alias, 'user_owner', 7], ['user_owner', 7]]);
+        });
+    }
+
+    it('rejects invalid input before querying D1', async () => {
+        const { db, calls } = createDb(() => []);
+        assert.deepEqual(await updateMailboxAlias(db, '', 7, 'alias'), { error: 'Sign in is required.' });
+        for (const id of [0, -1, 1.5]) {
+            assert.deepEqual(await updateMailboxAlias(db, 'user_owner', id, 'alias'), { error: 'Mailbox not found.' });
+        }
+        assert.deepEqual(await updateMailboxAlias(db, 'user_owner', 7, 'x'.repeat(401)), { error: 'remark is too long!' });
+        assert.equal(calls.length, 0);
+    });
+
+    it('does not update a mailbox the user does not own', async () => {
+        const { db, calls } = createDb(() => []);
+        assert.deepEqual(await updateMailboxAlias(db, 'user_owner', 7, 'alias'), { error: 'Mailbox not found.' });
+        assert.equal(calls.length, 1);
+        assert.match(calls[0].sql, /^SELECT/);
+        assert.deepEqual(calls[0].params, ['user_owner', 7]);
+    });
+
+    it('returns not found if the mailbox disappears before or after the update', async () => {
+        for (const changes of [0, 1]) {
+            const { db } = createDb((sql) => {
+                if (sql.startsWith('SELECT id FROM')) return [{ id: 7 }];
+                if (sql.startsWith('UPDATE')) return { meta: { changes } };
+                return [];
+            });
+            assert.deepEqual(await updateMailboxAlias(db, 'user_owner', 7, 'alias'), { error: 'Mailbox not found.' });
+        }
+    });
+
+    it('returns a mailbox update error when D1 throws', async () => {
+        const { db } = createDb((sql) => {
+            if (sql.startsWith('SELECT')) return [{ id: 7 }];
+            throw new Error('d1 down');
+        });
+        assert.deepEqual(await updateMailboxAlias(db, 'user_owner', 7, 'alias'), { error: 'Could not update mailbox.' });
+    });
+});
+
+describe('message mutations', () => {
+    const userId = 'user_owner';
+    const messageId = 'msg-sample';
+
+    for (const isRead of [true, false]) {
+        it(`marks a message as ${isRead ? 'read' : 'unread'} while retaining its existing status fields`, async () => {
+            const { db, calls } = createDb((sql) => sql.startsWith('SELECT') ? [{ id: 7 }] : { meta: { changes: 1 } });
+            const readStatus = isRead ? 1 : 0;
+            assert.deepEqual(await setMessageReadStatus(db, userId, messageId, isRead), { message_id: messageId, is_read: readStatus });
+            assert.match(calls[0].sql, /^SELECT e\.id[\s\S]+WHERE e\.message_id = \? AND uea\.user_id = \?/);
+            assert.match(calls[1].sql, /^INSERT OR REPLACE INTO email_status/);
+            assert.match(calls[1].sql, /LEFT JOIN email_status es ON es\.email_id = e\.id AND es\.user_id = \?/);
+            assert.match(calls[1].sql, /WHERE e\.message_id = \? AND uea\.user_id = \?/);
+            assert.match(calls[1].sql, /es\.id,[\s\S]+ELSE es\.is_starred END,[\s\S]+ELSE es\.is_archived END,[\s\S]+es\.notes, COALESCE\(es\.created_at, CURRENT_TIMESTAMP\)/);
+            assert.deepEqual(calls.map(({ params }) => params), [[messageId, userId], [userId, readStatus, userId, messageId, userId]]);
+        });
+    }
+
+    it('rejects unauthenticated calls and invalid message ids before querying D1', async () => {
+        const { db, calls } = createDb(() => []);
+        assert.deepEqual(await setMessageReadStatus(db, '', messageId, true), { error: 'Sign in is required.' });
+        assert.deepEqual(await deleteMessage(db, '', messageId), { error: 'Sign in is required.' });
+        for (const invalidId of ['', 'x'.repeat(2001)]) {
+            assert.deepEqual(await setMessageReadStatus(db, userId, invalidId, false), { error: 'Email not found.' });
+            assert.deepEqual(await deleteMessage(db, userId, invalidId), { error: 'Email not found.' });
+        }
+        assert.equal(calls.length, 0);
+    });
+
+    it('does not write or delete when the message is missing or owned by another user', async () => {
+        const { db, calls } = createDb(() => []);
+        assert.deepEqual(await setMessageReadStatus(db, userId, messageId, true), { error: 'Email not found.' });
+        assert.deepEqual(await deleteMessage(db, userId, messageId), { error: 'Email not found.' });
+        assert.equal(calls.length, 2);
+        for (const { sql, params } of calls) {
+            assert.match(sql, /^SELECT e\.id[\s\S]+WHERE e\.message_id = \? AND uea\.user_id = \?/);
+            assert.deepEqual(params, [messageId, userId]);
+        }
+    });
+
+    it('returns not found if the message disappears before the status write', async () => {
+        const { db } = createDb((sql) => sql.startsWith('SELECT') ? [{ id: 7 }] : { meta: { changes: 0 } });
+        assert.deepEqual(await setMessageReadStatus(db, userId, messageId, true), { error: 'Email not found.' });
+    });
+
+    it('returns a status update error when D1 throws', async () => {
+        const { db } = createDb((sql) => {
+            if (sql.startsWith('SELECT')) return [{ id: 7 }];
+            throw new Error('d1 down');
+        });
+        assert.deepEqual(await setMessageReadStatus(db, userId, messageId, true), { error: 'Could not update message status.' });
+    });
+
+    it('batches only the owned message and its status and tag relations in order', async (t) => {
+        const { db, calls } = createDb((sql) => sql.startsWith('SELECT') ? [{ id: 7 }] : { meta: { changes: 1 } });
+        const batch = t.mock.method(db, 'batch');
+        assert.deepEqual(await deleteMessage(db, userId, messageId), { deleted: true, message_id: messageId });
+        assert.equal(batch.mock.callCount(), 1);
+        assert.deepEqual(calls.map(({ sql }) => sql.replace(/\s+/g, ' ')), [
+            'SELECT e.id FROM emails e JOIN user_email_addresses uea ON e.user_email_id = uea.id WHERE e.message_id = ? AND uea.user_id = ?',
+            'DELETE FROM email_tag_relations WHERE email_id IN (SELECT e.id FROM emails e JOIN user_email_addresses uea ON e.user_email_id = uea.id WHERE e.message_id = ? AND uea.user_id = ?)',
+            'DELETE FROM email_status WHERE user_id = ? AND email_id IN (SELECT e.id FROM emails e JOIN user_email_addresses uea ON e.user_email_id = uea.id WHERE e.message_id = ? AND uea.user_id = ?)',
+            'DELETE FROM emails WHERE message_id = ? AND user_email_id IN (SELECT id FROM user_email_addresses WHERE user_id = ?)',
+        ]);
+        assert.deepEqual(calls.map(({ params }) => params), [
+            [messageId, userId], [messageId, userId], [userId, messageId, userId], [messageId, userId],
+        ]);
+    });
+
+    it('returns not found when the email delete changes no rows', async () => {
+        const { db } = createDb((sql) => sql.startsWith('SELECT') ? [{ id: 7 }] : { meta: { changes: 0 } });
+        assert.deepEqual(await deleteMessage(db, userId, messageId), { error: 'Email not found.' });
+    });
+
+    it('returns a delete error when the batch throws', async () => {
+        const { db } = createDb(() => [{ id: 7 }]);
+        db.batch = async () => { throw new Error('d1 down'); };
+        assert.deepEqual(await deleteMessage(db, userId, messageId), { error: 'Could not delete email.' });
     });
 });

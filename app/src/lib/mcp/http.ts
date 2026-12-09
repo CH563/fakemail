@@ -6,12 +6,19 @@ import { cors } from 'hono/cors';
 import type { MailDb } from './mail';
 import { resolveMcpResourceUrl } from './resource';
 import { createMailMcpServer } from './server';
+import { extractBearerToken, hasPersonalMcpTokenPrefix, verifyMcpToken } from './token';
 
 export const MCP_PATH = '/mcp';
 export const PROTECTED_RESOURCE_PATH = '/.well-known/oauth-protected-resource/mcp';
+export const PROTECTED_RESOURCE_ROOT_PATH = '/.well-known/oauth-protected-resource';
 export const AUTHORIZATION_SERVER_PATH = '/.well-known/oauth-authorization-server';
 
-const MCP_PATHS = new Set([MCP_PATH, PROTECTED_RESOURCE_PATH, AUTHORIZATION_SERVER_PATH]);
+const MCP_PATHS = new Set([
+    MCP_PATH,
+    PROTECTED_RESOURCE_PATH,
+    PROTECTED_RESOURCE_ROOT_PATH,
+    AUTHORIZATION_SERVER_PATH,
+]);
 
 export type McpRuntimeEnv = {
     MAIL_DB?: MailDb;
@@ -76,7 +83,7 @@ export function createMcpApp(env: McpRuntimeEnv) {
         return c.json({ error: 'server_error' }, 500);
     });
 
-    app.all(PROTECTED_RESOURCE_PATH, (c) => {
+    const serveProtectedResourceMetadata = (c: Parameters<Parameters<Hono['all']>[1]>[0]) => {
         if (c.req.method === 'OPTIONS') return c.body(null, 200, metadataCorsHeaders);
         return c.json(generateProtectedResourceMetadata({
             publishableKey,
@@ -86,7 +93,9 @@ export function createMcpApp(env: McpRuntimeEnv) {
             'cache-control': 'max-age=3600',
             ...metadataCorsHeaders,
         });
-    });
+    };
+    app.all(PROTECTED_RESOURCE_PATH, serveProtectedResourceMetadata);
+    app.all(PROTECTED_RESOURCE_ROOT_PATH, serveProtectedResourceMetadata);
     app.all(AUTHORIZATION_SERVER_PATH, async (c) => {
         if (c.req.method === 'OPTIONS') return c.body(null, 200, metadataCorsHeaders);
         try {
@@ -101,6 +110,27 @@ export function createMcpApp(env: McpRuntimeEnv) {
         }
     });
     app.all(MCP_PATH, async (c, next) => {
+        const bearerToken = extractBearerToken(c.req.header('authorization'));
+
+        // Personal MCP tokens (`fm_...`) created on /settings authenticate directly
+        // against D1 without requiring Clerk OAuth, enabling persistent connections
+        // from any Streamable HTTP MCP client.
+        if (hasPersonalMcpTokenPrefix(bearerToken)) {
+            const verified = await verifyMcpToken(env.MAIL_DB ?? unavailableDb(), bearerToken);
+            if (!verified) {
+                return c.json({ error: 'Unauthorized' }, {
+                    status: 401,
+                    headers: {
+                        'WWW-Authenticate': bearerChallenge(resourceUrl, mcpAuthOptions.requiredScopes, 'invalid_token'),
+                    },
+                });
+            }
+            return streamableHttpHandler(
+                () => createMailMcpServer(env.MAIL_DB ?? unavailableDb(), verified.userId),
+                WebStandardStreamableHTTPServerTransport,
+            )(c, next);
+        }
+
         // mcpAuth returns 405 for an unauthenticated GET while the handshake is
         // public (the default). That response has no WWW-Authenticate header.
         // Clerk's MCP checker only sends this GET, so answer it with the same
@@ -138,8 +168,12 @@ export function handleMcpHttp(request: Request, env: McpRuntimeEnv): Response | 
             headers: { 'content-type': 'application/json' },
         });
     }
-    const publishableKey = env.CLERK_PUBLISHABLE_KEY || env.PUBLIC_CLERK_PUBLISHABLE_KEY;
-    if (!publishableKey || !env.CLERK_SECRET_KEY) {
+    const publishableKey = env.CLERK_PUBLISHABLE_KEY || env.PUBLIC_CLERK_PUBLISHABLE_KEY || '';
+    const secretKey = env.CLERK_SECRET_KEY || '';
+    const isPersonalTokenRequest =
+        (url.pathname === MCP_PATH || url.pathname === `${MCP_PATH}/`) &&
+        hasPersonalMcpTokenPrefix(extractBearerToken(request.headers.get('authorization')));
+    if (!isPersonalTokenRequest && (!publishableKey || !secretKey)) {
         return new Response(JSON.stringify({ error: 'server_error' }), {
             status: 500,
             headers: { 'content-type': 'application/json' },
@@ -148,7 +182,7 @@ export function handleMcpHttp(request: Request, env: McpRuntimeEnv): Response | 
     const bindings = {
         ...env,
         CLERK_PUBLISHABLE_KEY: publishableKey,
-        CLERK_SECRET_KEY: env.CLERK_SECRET_KEY,
+        CLERK_SECRET_KEY: secretKey,
     };
     return createMcpApp(bindings).fetch(request, bindings);
 }
@@ -158,8 +192,9 @@ export function handleMcpHttp(request: Request, env: McpRuntimeEnv): Response | 
  * RFC 9728 URL derived from the same `resourceUrl` passed to `mcpAuth`
  * (`resolveMcpResourceUrl`, including `MCP_RESOURCE_URL`).
  */
-function bearerChallenge(resourceUrl: string, scopes: readonly string[]): string {
+function bearerChallenge(resourceUrl: string, scopes: readonly string[], error?: string): string {
     const params = [`resource_metadata=${quotedAuthParam(resourceMetadataUrlFor(resourceUrl))}`];
+    if (error) params.push(`error=${quotedAuthParam(error)}`);
     if (scopes.length > 0) params.push(`scope=${quotedAuthParam(scopes.join(' '))}`);
     return `Bearer ${params.join(', ')}`;
 }

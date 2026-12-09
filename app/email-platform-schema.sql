@@ -18,6 +18,7 @@ CREATE TABLE emails (
     user_email_id INTEGER NOT NULL,         -- 关联的用户邮箱ID
     subject TEXT,                           -- 邮件主题
     sender TEXT NOT NULL,                   -- 发件人
+    sender_name TEXT,                       -- 发件人名称
     recipient TEXT NOT NULL,                -- 收件人
     cc TEXT,                                -- 抄送人列表
     bcc TEXT,                               -- 密送人列表
@@ -66,3 +67,16 @@ CREATE TABLE email_tag_relations (
     UNIQUE (email_id, tag_id)
 );
 CREATE INDEX idx_email_tag_relations_tag_id ON email_tag_relations(tag_id);
+
+-- 个人 MCP 访问令牌表
+CREATE TABLE mcp_tokens (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,   -- 主键ID
+    user_id TEXT NOT NULL,                  -- 关联的用户ID
+    name TEXT NOT NULL DEFAULT 'Default',   -- 令牌名称
+    token_hash TEXT NOT NULL,               -- 令牌SHA-256哈希
+    token_prefix TEXT NOT NULL,             -- 令牌前缀(用于展示识别)
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,  -- 创建时间
+    last_used_at DATETIME,                  -- 最后使用时间
+    UNIQUE (token_hash)
+);
+CREATE INDEX idx_mcp_tokens_user_id ON mcp_tokens(user_id);
