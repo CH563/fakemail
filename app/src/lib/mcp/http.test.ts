@@ -109,7 +109,7 @@ describe('product MCP HTTP', () => {
         assert.equal(isProductMcpPath('/api/getMails'), false);
     });
 
-    it('lists all eight mailbox and message tools and their schemas without a token', async () => {
+    it('lists every mailbox and message tool and their schemas without a token', async () => {
         const response = await handleMcpHttp(mcpRequest('POST', {
             jsonrpc: '2.0',
             id: 1,
@@ -131,6 +131,7 @@ describe('product MCP HTTP', () => {
         assert.deepEqual(names, [
             'create_mailbox', 'delete_mailbox', 'delete_message', 'get_message',
             'list_mailboxes', 'list_messages', 'set_message_read_status', 'update_mailbox_alias',
+            'wait_for_message',
         ]);
         for (const tool of tools) {
             assert.equal(tool.outputSchema?.type, 'object', tool.name);
@@ -145,6 +146,16 @@ describe('product MCP HTTP', () => {
         }
         const read = tools.find((tool) => tool.name === 'set_message_read_status');
         assert.equal(read?.inputSchema?.properties?.is_read?.type, 'boolean');
+        const wait = tools.find((tool) => tool.name === 'wait_for_message');
+        assert.deepEqual(Object.keys(wait?.inputSchema?.properties ?? {}).sort(), ['id', 'since', 'timeout_ms']);
+        const timeout = wait?.inputSchema?.properties?.timeout_ms as { type?: string; maximum?: number } | undefined;
+        assert.equal(timeout?.type, 'integer');
+        assert.equal(timeout?.maximum, 300_000);
+        const waitOutput = wait?.outputSchema as { required?: string[]; properties?: Record<string, unknown> } | undefined;
+        assert.deepEqual(Object.keys(waitOutput?.properties ?? {}).sort(), [
+            'mailbox_id', 'message', 'since', 'timed_out', 'verification',
+        ]);
+        assert.deepEqual([...(waitOutput?.required ?? [])].sort(), ['mailbox_id', 'since', 'timed_out']);
     });
 
     it('challenges create_mailbox and delete_mailbox when there is no Clerk token', async () => {
@@ -367,6 +378,46 @@ describe('product MCP HTTP', () => {
         });
         assert.deepEqual(mailboxQueries, [['user_personal_owner']]);
         assert.equal(lastUsedUpdated, true);
+    });
+
+    it('returns a wait timeout as a normal tool result for the token owner', async () => {
+        const personalToken = 'fm_test_wait_token_with_plenty_of_entropy_123456';
+        const expectedHash = await hashMcpToken(personalToken);
+        const mailQueries: unknown[][] = [];
+        const waitDb: MailDb = {
+            prepare(sql) {
+                return {
+                    bind(...params) {
+                        return {
+                            async run() {
+                                const query = sql.trim();
+                                if (query.startsWith('CREATE TABLE') || query.startsWith('CREATE INDEX')) return { results: [] };
+                                if (query.includes('FROM mcp_tokens WHERE token_hash = ?')) {
+                                    return { results: params[0] === expectedHash ? [{ id: 44, user_id: 'user_wait_owner' }] : [] };
+                                }
+                                if (query.startsWith('UPDATE mcp_tokens SET last_used_at')) return { meta: { changes: 1 } };
+                                mailQueries.push(params);
+                                if (query.startsWith('SELECT id FROM user_email_addresses')) return { results: [{ id: 11 }] };
+                                return { results: [] };
+                            },
+                        };
+                    },
+                };
+            },
+            async batch() {
+                return [];
+            },
+        };
+        const response = await handleMcpHttp(toolRequest('wait_for_message', { id: 11, timeout_ms: 0 }, personalToken), { MAIL_DB: waitDb });
+        assert.equal(response.status, 200);
+        const body = await readRpc(response) as {
+            result?: { isError?: boolean; structuredContent?: unknown; content?: { text?: string }[] };
+        };
+        assert.notEqual(body.result?.isError, true);
+        assert.deepEqual(body.result?.structuredContent, { timed_out: true, mailbox_id: 11, since: '' });
+        assert.deepEqual(JSON.parse(body.result?.content?.[0]?.text ?? '{}'), { timed_out: true, mailbox_id: 11, since: '' });
+        assert.ok(mailQueries.every((params) => params.includes('user_wait_owner')));
+        assert.equal(mailQueries.some((params) => params.includes('user_personal_owner')), false);
     });
 
     it('runs all three mutation tools with either bearer type and binds its owner on each mail query', async (t) => {
