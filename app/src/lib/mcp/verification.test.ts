@@ -97,4 +97,72 @@ describe('extractVerification', () => {
         assert.deepEqual(result.codes, []);
         assert.deepEqual(result.links, ['https://example.com/verify?token=111111222333']);
     });
+
+    it('reads a 4-digit code labeled 验证码', () => {
+        const result = extractVerification({
+            subject: '登录验证',
+            bodyText: '验证码：1234',
+            bodyHtml: '',
+        });
+        assert.deepEqual(result.codes, ['1234']);
+    });
+
+    it('reads a mixed letter and digit code after a Chinese label', () => {
+        const result = extractVerification({
+            subject: '',
+            bodyText: '验证码 12AB',
+            bodyHtml: '',
+        });
+        assert.deepEqual(result.codes, ['12AB']);
+    });
+
+    it('reads 校验码, 动态码, and 确认码', () => {
+        const samples = [
+            ['您的校验码：88991', '88991'],
+            ['动态码 AB12CD', 'AB12CD'],
+            ['确认码: 556677', '556677'],
+        ] as const;
+        for (const [bodyText, code] of samples) {
+            const result = extractVerification({ subject: '', bodyText, bodyHtml: '' });
+            assert.deepEqual(result.codes, [code], bodyText);
+        }
+    });
+
+    it('reads a Chinese labeled code that exists only in the HTML body', () => {
+        const result = extractVerification({
+            subject: '账号确认',
+            bodyText: '',
+            bodyHtml: '<p>您的验证码：<strong>1234</strong>，请在 10 分钟内输入。</p>',
+        });
+        assert.deepEqual(result.codes, ['1234']);
+        assert.deepEqual(result.links, []);
+    });
+
+    it('returns every Chinese labeled code instead of picking one', () => {
+        const result = extractVerification({
+            subject: '',
+            bodyText: '验证码：1234。备用校验码：5678',
+            bodyHtml: '',
+        });
+        assert.deepEqual(result.codes, ['1234', '5678']);
+    });
+
+    it('does not treat a year after a Chinese label as a code', () => {
+        const result = extractVerification({
+            subject: '欢迎 2026',
+            bodyText: '验证码：2026',
+            bodyHtml: '<p>版权所有 2024</p>',
+        });
+        assert.deepEqual(result.codes, []);
+    });
+
+    it('does not take digits out of a URL when the message uses a Chinese label', () => {
+        const result = extractVerification({
+            subject: '',
+            bodyText: '验证码请打开 https://example.com/verify?token=111111222333',
+            bodyHtml: '',
+        });
+        assert.deepEqual(result.codes, []);
+        assert.deepEqual(result.links, ['https://example.com/verify?token=111111222333']);
+    });
 });

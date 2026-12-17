@@ -18,6 +18,7 @@ const LABELED_CODES = [
     /(?<![A-Za-z])(?:code|pin)\s*(?:is|:|#)\s*([A-Za-z0-9]{4,8})/gi,
     /(?<![A-Za-z])code\s+([A-Za-z0-9]{4,8})/gi,
     /\b([A-Za-z0-9]{4,8})\s+is your\s+(?:[\w-]+\s+){0,4}(?:code|otp|pin|password)\b/gi,
+    /(?:验证码|校验码|动态码|确认码)\s*[:：为是]?\s*[【\[]?\s*([A-Za-z0-9]{4,8})(?![A-Za-z0-9])/g,
 ];
 const STANDALONE_CODE = /(?<![A-Za-z0-9#])(\d{6})(?![A-Za-z0-9])/g;
 
