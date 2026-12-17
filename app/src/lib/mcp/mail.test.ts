@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
-    createMailbox, deleteMailbox, deleteMessage, generateMailboxAddress, getMessage, listMailboxes, listMessages,
-    setMessageReadStatus, updateMailboxAlias, type MailDb,
+    MAX_WAIT_MS, WAIT_POLL_INTERVAL_MS, createMailbox, deleteMailbox, deleteMessage, generateMailboxAddress,
+    getMessage, listMailboxes, listMessages, setMessageReadStatus, updateMailboxAlias, waitForMessage, type MailDb,
 } from './mail.ts';
 
 type Call = { sql: string; params: unknown[] };
@@ -410,5 +410,248 @@ describe('message mutations', () => {
         const { db } = createDb(() => [{ id: 7 }]);
         db.batch = async () => { throw new Error('d1 down'); };
         assert.deepEqual(await deleteMessage(db, userId, messageId), { error: 'Could not delete email.' });
+    });
+});
+
+function compactSql(sql: string): string {
+    return sql.replace(/\s+/g, ' ').trim();
+}
+
+describe('waitForMessage', () => {
+    const userId = 'user_owner';
+    const mailboxId = 7;
+
+    function arrivedMessage() {
+        return {
+            id: 11,
+            message_id: 'msg-new',
+            subject: 'Verify',
+            sender: 'sender@example.test',
+            sender_name: 'Sender',
+            cc: '',
+            body_text: 'Please verify your email address.',
+            body_html: '<p>Your verification code is <b>948201</b></p><a href="https://example.com/verify?token=abc">Go</a>',
+            received_at: '2026-01-03T00:00:02.000Z',
+            is_read: 0,
+        };
+    }
+
+    it('does not read a mailbox the user does not own', async () => {
+        const sleeps: number[] = [];
+        const { db, calls } = createDb(() => []);
+        const result = await waitForMessage(db, userId, 2, {
+            timeoutMs: MAX_WAIT_MS,
+            sleep: async (ms) => { sleeps.push(ms); },
+        });
+        assert.deepEqual(result, { error: 'Mailbox not found.' });
+        assert.equal(calls.length, 1);
+        assert.match(calls[0].sql, /user_email_addresses/);
+        assert.doesNotMatch(calls[0].sql, /DELETE|UPDATE|INSERT/i);
+        assert.deepEqual(calls[0].params, [userId, 2]);
+        assert.equal(sleeps.length, 0);
+    });
+
+    it('rejects an unauthenticated wait before querying', async () => {
+        const { db, calls } = createDb(() => []);
+        assert.deepEqual(await waitForMessage(db, '', mailboxId, { timeoutMs: 0 }), { error: 'Sign in is required.' });
+        assert.deepEqual(await waitForMessage(db, userId, 0, { timeoutMs: 0 }), { error: 'Mailbox not found.' });
+        assert.equal(calls.length, 0);
+    });
+
+    it('does not follow a cursor outside this mailbox', async () => {
+        const { db, calls } = createDb((sql) => {
+            if (compactSql(sql).startsWith('SELECT id FROM user_email_addresses')) return [{ id: mailboxId }];
+            return [];
+        });
+        const result = await waitForMessage(db, userId, mailboxId, {
+            since: 'msg-other-user',
+            timeoutMs: MAX_WAIT_MS,
+            sleep: async () => { throw new Error('should not wait'); },
+        });
+        assert.deepEqual(result, { error: 'Cursor not found.' });
+        assert.equal(calls.length, 2);
+        assert.match(calls[1].sql, /e\.message_id = \?/);
+        assert.match(calls[1].sql, /uea\.user_id = \?/);
+        assert.match(calls[1].sql, /uea\.id = \?/);
+        assert.deepEqual(calls[1].params, ['msg-other-user', userId, mailboxId]);
+        assert.equal(calls.some((call) => /body_text|body_html/.test(call.sql)), false);
+    });
+
+    it('returns a timeout result when no newer message arrives', async () => {
+        let now = 0;
+        const sleeps: number[] = [];
+        const { db, calls } = createDb((sql, params) => {
+            const compact = compactSql(sql);
+            if (compact.startsWith('SELECT id FROM user_email_addresses')) return [{ id: mailboxId }];
+            if (compact.includes('ORDER BY e.id DESC')) return [{ id: 4, message_id: 'msg-old' }];
+            if (compact.includes('e.id > ?')) {
+                if (!params.includes(userId) || !params.includes(mailboxId)) {
+                    return [{
+                        id: 99,
+                        message_id: 'msg-leak',
+                        subject: 'Other',
+                        sender: 'other@example.test',
+                        sender_name: 'Other',
+                        cc: '',
+                        body_text: 'SECRET CODE 999999',
+                        body_html: '',
+                        received_at: '2026-01-04T00:00:00.000Z',
+                        is_read: 0,
+                    }];
+                }
+                return [];
+            }
+            return [];
+        });
+        const result = await waitForMessage(db, userId, mailboxId, {
+            timeoutMs: 2_500,
+            now: () => now,
+            sleep: async (ms) => {
+                sleeps.push(ms);
+                now += ms;
+            },
+        });
+        assert.deepEqual(result, { timed_out: true, mailbox_id: mailboxId, since: 'msg-old' });
+        assert.equal('error' in result, false);
+        assert.equal(JSON.stringify(result).includes('SECRET'), false);
+        assert.deepEqual(sleeps, [WAIT_POLL_INTERVAL_MS, WAIT_POLL_INTERVAL_MS, 500]);
+        const polls = calls.filter((call) => call.sql.includes('e.id > ?'));
+        assert.equal(polls.length, 4);
+        for (const poll of polls) {
+            assert.match(poll.sql, /uea\.user_id = \?/);
+            assert.match(poll.sql, /es\.user_id = \?/);
+            assert.deepEqual(poll.params, [userId, mailboxId, userId, 4]);
+        }
+    });
+
+    it('returns a message stored before the call when since points at the previous message', async () => {
+        const sleeps: number[] = [];
+        const { db } = createDb((sql, params) => {
+            const compact = compactSql(sql);
+            if (compact.startsWith('SELECT id FROM user_email_addresses')) return [{ id: mailboxId }];
+            if (compact.includes('e.message_id = ?')) {
+                assert.deepEqual(params, ['msg-old', userId, mailboxId]);
+                return [{ id: 10 }];
+            }
+            if (compact.includes('e.id > ?')) {
+                assert.deepEqual(params, [userId, mailboxId, userId, 10]);
+                return [arrivedMessage()];
+            }
+            throw new Error(`unexpected sql ${compact}`);
+        });
+        const result = await waitForMessage(db, userId, mailboxId, {
+            since: 'msg-old',
+            timeoutMs: MAX_WAIT_MS,
+            now: () => 0,
+            sleep: async (ms) => { sleeps.push(ms); },
+        });
+        assert.deepEqual(sleeps, []);
+        assert.deepEqual(result, {
+            timed_out: false,
+            mailbox_id: mailboxId,
+            since: 'msg-new',
+            message: {
+                message_id: 'msg-new',
+                subject: 'Verify',
+                sender: 'sender@example.test',
+                senderName: 'Sender',
+                cc: '',
+                content: 'Please verify your email address.',
+                received_at: '2026-01-03T00:00:02.000Z',
+                is_read: 0,
+            },
+            verification: {
+                codes: ['948201'],
+                links: ['https://example.com/verify?token=abc'],
+            },
+        });
+    });
+
+    it('includes an already stored message when since is the empty cursor from an empty mailbox', async () => {
+        const { db, calls } = createDb((sql, params) => {
+            const compact = compactSql(sql);
+            if (compact.startsWith('SELECT id FROM user_email_addresses')) return [{ id: mailboxId }];
+            if (compact.includes('e.id > ?')) {
+                assert.equal(params.at(-1), 0);
+                return [arrivedMessage()];
+            }
+            return [];
+        });
+        const result = await waitForMessage(db, userId, mailboxId, {
+            since: '',
+            timeoutMs: 0,
+            sleep: async () => { throw new Error('should not sleep'); },
+        });
+        assert.equal('timed_out' in result && result.timed_out, false);
+        assert.equal('since' in result && result.since, 'msg-new');
+        assert.equal(calls.some((call) => call.sql.includes('ORDER BY e.id DESC')), false);
+    });
+
+    it('ignores messages already stored when since is omitted', async () => {
+        const { db } = createDb((sql, params) => {
+            const compact = compactSql(sql);
+            if (compact.startsWith('SELECT id FROM user_email_addresses')) return [{ id: mailboxId }];
+            if (compact.includes('ORDER BY e.id DESC')) return [{ id: 11, message_id: 'msg-already' }];
+            if (compact.includes('e.id > ?')) {
+                if (params.at(-1) !== 11) return [arrivedMessage()];
+                return [];
+            }
+            return [];
+        });
+        const result = await waitForMessage(db, userId, mailboxId, {
+            timeoutMs: 0,
+            sleep: async () => { throw new Error('should not sleep'); },
+        });
+        assert.deepEqual(result, { timed_out: true, mailbox_id: mailboxId, since: 'msg-already' });
+    });
+
+    it('returns a message that arrives on a later poll', async () => {
+        let now = 0;
+        let polls = 0;
+        const { db } = createDb((sql) => {
+            const compact = compactSql(sql);
+            if (compact.startsWith('SELECT id FROM user_email_addresses')) return [{ id: mailboxId }];
+            if (compact.includes('ORDER BY e.id DESC')) return [{ id: 3, message_id: 'msg-old' }];
+            if (compact.includes('e.id > ?')) {
+                polls += 1;
+                return polls < 3 ? [] : [arrivedMessage()];
+            }
+            return [];
+        });
+        const result = await waitForMessage(db, userId, mailboxId, {
+            timeoutMs: 10_000,
+            now: () => now,
+            sleep: async (ms) => { now += ms; },
+        });
+        assert.equal(polls, 3);
+        assert.equal('timed_out' in result && result.timed_out, false);
+        assert.equal('message' in result && result.message.message_id, 'msg-new');
+        assert.ok(now >= WAIT_POLL_INTERVAL_MS * 2);
+    });
+
+    it('does not wait longer than the safe maximum', async () => {
+        let now = 0;
+        const sleeps: number[] = [];
+        const { db } = createDb((sql) => {
+            const compact = compactSql(sql);
+            if (compact.startsWith('SELECT id FROM user_email_addresses')) return [{ id: mailboxId }];
+            return [];
+        });
+        const result = await waitForMessage(db, userId, mailboxId, {
+            timeoutMs: 120_000,
+            now: () => now,
+            sleep: async (ms) => {
+                sleeps.push(ms);
+                now += ms;
+            },
+        });
+        assert.deepEqual(result, { timed_out: true, mailbox_id: mailboxId, since: '' });
+        assert.equal(sleeps.reduce((total, ms) => total + ms, 0), MAX_WAIT_MS);
+        assert.ok(sleeps.every((ms) => ms <= WAIT_POLL_INTERVAL_MS));
+    });
+
+    it('returns a read error when a wait query throws', async () => {
+        const { db } = createDb(() => { throw new Error('d1 down'); });
+        assert.deepEqual(await waitForMessage(db, userId, mailboxId, { timeoutMs: 0 }), { error: 'Could not read mail.' });
     });
 });

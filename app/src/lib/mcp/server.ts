@@ -2,8 +2,8 @@ import { isClerkAuthInfo } from '@clerk/mcp-tools/hono';
 import { McpServer, type CallToolResult } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import {
-    createMailbox, deleteMailbox, deleteMessage, getMessage, isMailError, listMailboxes, listMessages,
-    setMessageReadStatus, updateMailboxAlias, type MailDb,
+    MAX_WAIT_MS, createMailbox, deleteMailbox, deleteMessage, getMessage, isMailError, listMailboxes, listMessages,
+    setMessageReadStatus, updateMailboxAlias, waitForMessage, type MailDb,
 } from './mail';
 
 const mailboxSchema = z.object({
@@ -25,6 +25,11 @@ const summarySchema = z.object({
 
 const messageSchema = summarySchema.extend({
     content: z.string().describe('Message body. Plain text when the message has one, otherwise HTML. Same field as GET /api/getMails.'),
+});
+
+const verificationSchema = z.object({
+    codes: z.array(z.string()).describe('Candidate verification codes from the subject, plain text, and HTML.'),
+    links: z.array(z.string()).describe('Candidate verification or magic links from the subject, plain text, and HTML.'),
 });
 
 type ToolContext = {
@@ -62,7 +67,7 @@ export function createMailMcpServer(db: MailDb, authenticatedUserId?: string): M
         { name: 'fakemail', version: '1.0.0' },
         {
             instructions:
-                'Fake Mail MCP for the signed-in user at mail.fakeact.fun. create_mailbox adds one generated @fakeact.fun address (maximum 5, optional alias), list_mailboxes lists addresses, update_mailbox_alias edits or clears a remark, and delete_mailbox deletes a mailbox and its messages. list_messages lists messages by mailbox id, and get_message reads the body by message_id without changing its read status. set_message_read_status marks a message as read or unread, and delete_message permanently removes a message. Custom address prefixes and anonymous 2-hour addresses are unsupported.',
+                'Fake Mail MCP for the signed-in user at mail.fakeact.fun. create_mailbox adds one generated @fakeact.fun address (maximum 5, optional alias), list_mailboxes lists addresses, update_mailbox_alias edits or clears a remark, and delete_mailbox deletes a mailbox and its messages. list_messages lists messages by mailbox id, and get_message reads the body by message_id without changing its read status. set_message_read_status marks a message as read or unread, and delete_message permanently removes a message. wait_for_message waits up to 25 seconds for the next message in one mailbox and returns verification codes and links from the subject, plain text, and HTML. Pass since so a message that arrived just before the wait is not missed. A timeout is timed_out true, not an error. Custom address prefixes and anonymous 2-hour addresses are unsupported.',
         },
     );
 
@@ -233,6 +238,34 @@ export function createMailMcpServer(db: MailDb, authenticatedUserId?: string): M
             const userId = userIdFrom(ctx, authenticatedUserId);
             if (!userId) return toolError('Sign in is required.');
             const result = await deleteMessage(db, userId, message_id);
+            if (isMailError(result)) return toolError(result.error);
+            return toolJson(result);
+        },
+    );
+
+    server.registerTool(
+        'wait_for_message',
+        {
+            title: 'Wait for message',
+            description:
+                `Waits for the next message in one mailbox owned by the signed-in user. Pass since as a message_id already seen, or as an empty string when list_messages returned no messages, so a message that arrived before this call is still returned. Omit since to ignore mail already stored. timeout_ms defaults to 20000 and is capped at ${MAX_WAIT_MS}, which stays under the MCP client timeout and the Workers free-plan D1 subrequest budget. When no message arrives, timed_out is true and the call is not an error; call again with the returned since. verification.codes and verification.links are candidates from the subject, plain text, and HTML. Does not change read status.`,
+            inputSchema: z.object({
+                id: z.number().int().positive().describe('Mailbox id from list_mailboxes.'),
+                since: z.string().max(2000).optional().describe('message_id of the last message already seen, or an empty string when the mailbox had no messages. Omit to wait only for a message stored after this call starts.'),
+                timeout_ms: z.number().int().nonnegative().max(300_000).optional().describe(`How long to wait, in milliseconds. Values above ${MAX_WAIT_MS} wait ${MAX_WAIT_MS} ms. Default 20000. Expiry is a normal timed_out result.`),
+            }),
+            outputSchema: z.object({
+                timed_out: z.boolean(),
+                mailbox_id: z.number().int(),
+                since: z.string().describe('Cursor to pass as since on the next wait. A message id, or an empty string when the mailbox had no messages.'),
+                message: messageSchema.optional(),
+                verification: verificationSchema.optional(),
+            }),
+        },
+        async ({ id, since, timeout_ms }, ctx) => {
+            const userId = userIdFrom(ctx, authenticatedUserId);
+            if (!userId) return toolError('Sign in is required.');
+            const result = await waitForMessage(db, userId, id, { since, timeoutMs: timeout_ms });
             if (isMailError(result)) return toolError(result.error);
             return toolJson(result);
         },
